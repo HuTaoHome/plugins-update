@@ -1,11 +1,95 @@
 import { createRequire } from "module"
 import fetch from "node-fetch"
 import fs from "fs"
+import { createHash } from "node:crypto"
+import { join } from "node:path"
 const require = createRequire(import.meta.url)
 const { exec } = require("child_process")
 
 let plugins_list_url = "https://raw.gitcode.com/HuTao777/plugins-update/raw/main/plugins.json"
 let pluginsList_temp
+const pluginsPerPage = 30
+// Keep the template in this file so the existing single-file install still works.
+const pluginListTemplate = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; color: #182536; font: 17px/1.45 "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  #container { width: 960px; padding: 28px; background: #edf2f7; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px;
+    padding: 20px 24px; border-radius: 16px; background: #142a46; color: #fff; }
+  h1 { margin: 0; font-size: 28px; }
+  .summary { margin: 4px 0 0; color: #c9d9eb; }
+  .page { padding: 8px 14px; border-radius: 10px; background: #28496d; white-space: nowrap; }
+  .plugins { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  article { min-width: 0; padding: 14px; border: 1px solid #d5e0eb; border-radius: 12px;
+    background: #fff; overflow-wrap: anywhere; }
+  h2 { margin: 0 0 5px; font-size: 20px; }
+  .number { margin-right: 8px; color: #175b9e; font-variant-numeric: tabular-nums; }
+  article p { margin: 5px 0; }
+  .author, .source { color: #495c72; font-size: 15px; }
+  .command { padding: 5px 8px; border-radius: 6px; color: #124779; background: #edf5ff;
+    font-weight: bold; }
+</style>
+</head>
+<body>
+<main id="container">
+  <header>
+    <div><h1>云崽插件列表</h1><p class="summary">共 {{total}} 项 · 每页最多 30 项</p></div>
+    <strong class="page">第 {{page}} / {{pages}} 页</strong>
+  </header>
+  <section class="plugins">
+    {{each rows item}}
+    <article>
+      <h2><span class="number">{{item.number}}.</span>{{item.name}}</h2>
+      <p class="author">作者：{{item.author}}</p>
+      <p>{{item.description}}</p>
+      <p class="source">来源：{{item.url}}</p>
+      <p class="command">#安装{{item.pathname}}</p>
+    </article>
+    {{/each}}
+  </section>
+</main>
+</body>
+</html>`
+
+// Older Yunzai renderers can overwrite the same output HTML during concurrent calls.
+let pluginListRenderQueue = Promise.resolve()
+function renderPluginList (plugins) {
+  const render = pluginListRenderQueue.then(async () => {
+    const { default: puppeteer } = await import("../../lib/puppeteer/puppeteer.js")
+    const templateDir = join("temp", "plugins-update")
+    const templateHash = createHash("sha256").update(pluginListTemplate).digest("hex").slice(0, 16)
+    const tplFile = join(templateDir, `catalog-${templateHash}.html`)
+    await fs.promises.mkdir(templateDir, { recursive: true })
+    await fs.promises.writeFile(tplFile, pluginListTemplate)
+
+    const pages = Math.ceil(plugins.length / pluginsPerPage)
+    const images = []
+    for (let offset = 0; offset < plugins.length; offset += pluginsPerPage) {
+      const page = images.length + 1
+      const rows = plugins.slice(offset, offset + pluginsPerPage).map((item, index) => ({
+        number: offset + index + 1,
+        name: String(item.pluginname || item.pathname || "未命名插件"),
+        author: String(item.author || "未知"),
+        description: String(item.describe || "暂无简介"),
+        url: String(item.url || "未知"),
+        pathname: String(item.pathname || "")
+      }))
+      const image = await puppeteer.screenshot("plugins-update-catalog", {
+        tplFile, saveId: "catalog", imgType: "png", page, pages, total: plugins.length, rows
+      })
+      if (!image) throw new Error(`第 ${page} 页渲染失败`)
+      images.push(image)
+    }
+    return images
+  })
+  pluginListRenderQueue = render.catch(() => {})
+  return render
+}
 export class example2 extends plugin {
   constructor () {
     super({
@@ -235,22 +319,47 @@ export class example2 extends plugin {
 
   async pluginList (e) {
     if (!e.isMaster) return false
-    let plugins_list = await this.getplugins()
-    let msgList = []
-    for (let item of plugins_list) {
-      let msg = `插件名称:${item.pluginname}\n作者:${item.author}\n简介:${item.describe}\n插件链接:${item.url}\n安装指令:#安装${item.pathname}`
-      msgList.push({
-        user_id: e.self_id,
-        message: msg
-      })
-    }
-    let msg
+    let images
     try {
-      msg = await e.group.makeForwardMsg(msgList)
-    } catch {
-      msg = await e.friend.makeForwardMsg(msgList)
+      const plugins = await this.getplugins()
+      if (!Array.isArray(plugins)) throw new Error("插件目录格式无效")
+      images = plugins.length ? await renderPluginList(plugins) : []
+    } catch (err) {
+      console.error("[插件安装器] 生成插件列表失败", err)
+      await e.reply("插件列表生成失败，请稍后重试。")
+      return true
     }
-    await e.reply(msg)
+    if (images.length === 0) {
+      await e.reply("插件列表为空。")
+      return true
+    }
+    if (images.length === 1) {
+      await e.reply(images[0])
+      return true
+    }
+
+    // Group and private images must be packaged by their own contact.
+    const contact = e.isGroup ? e.group : e.friend
+    if (typeof contact?.makeForwardMsg !== "function") {
+      await e.reply("当前 QQ 适配器不支持合并转发插件列表。")
+      return true
+    }
+    let forward
+    try {
+      const user_id = e.self_id ?? e.bot?.uin
+      const nickname = e.bot?.nickname || "插件安装器"
+      forward = await contact.makeForwardMsg(images.map(image => ({
+        user_id,
+        nickname,
+        message: [image]
+      })))
+      if (!forward) throw new Error("合并转发消息为空")
+    } catch (err) {
+      console.error("[插件安装器] 创建列表合并转发失败", err)
+      await e.reply("插件列表合并转发失败，请稍后重试。")
+      return true
+    }
+    await e.reply(forward)
     return true
   }
 
