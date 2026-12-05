@@ -1,108 +1,30 @@
 import { createRequire } from "module"
+import { randomBytes } from "node:crypto"
 import fetch from "node-fetch"
 import fs from "fs"
-import { createHash } from "node:crypto"
-import { join } from "node:path"
 const require = createRequire(import.meta.url)
 const { exec } = require("child_process")
 
-let plugins_list_url = "https://raw.gitcode.com/HuTao777/plugins-update/raw/main/plugins.json"
+let plugins_list_url = "https://raw.githubusercontent.com/HuTaoHome/plugins-update/refs/heads/main/plugins.json"
 let pluginsList_temp
-const pluginsPerPage = 30
-// Keep the template in this file so the existing single-file install still works.
-const pluginListTemplate = `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<style>
-  * { box-sizing: border-box; }
-  body { margin: 0; color: #182536; font: 17px/1.45 "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
-  #container { width: 960px; padding: 28px; background: #edf2f7; }
-  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px;
-    padding: 20px 24px; border-radius: 16px; background: #142a46; color: #fff; }
-  h1 { margin: 0; font-size: 28px; }
-  .summary { margin: 4px 0 0; color: #c9d9eb; }
-  .page { padding: 8px 14px; border-radius: 10px; background: #28496d; white-space: nowrap; }
-  .plugins { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  article { min-width: 0; padding: 14px; border: 1px solid #d5e0eb; border-radius: 12px;
-    background: #fff; overflow-wrap: anywhere; }
-  h2 { margin: 0 0 5px; font-size: 20px; }
-  .number { margin-right: 8px; color: #175b9e; font-variant-numeric: tabular-nums; }
-  article p { margin: 5px 0; }
-  .author, .source { color: #495c72; font-size: 15px; }
-  .command { padding: 5px 8px; border-radius: 6px; color: #124779; background: #edf5ff;
-    font-weight: bold; }
-</style>
-</head>
-<body>
-<main id="container">
-  <header>
-    <div><h1>云崽插件列表</h1><p class="summary">共 {{total}} 项 · 每页最多 30 项</p></div>
-    <strong class="page">第 {{page}} / {{pages}} 页</strong>
-  </header>
-  <section class="plugins">
-    {{each rows item}}
-    <article>
-      <h2><span class="number">{{item.number}}.</span>{{item.name}}</h2>
-      <p class="author">作者：{{item.author}}</p>
-      <p>{{item.description}}</p>
-      <p class="source">来源：{{item.url}}</p>
-      <p class="command">#安装{{item.pathname}}</p>
-    </article>
-    {{/each}}
-  </section>
-</main>
-</body>
-</html>`
-
-// Older Yunzai renderers can overwrite the same output HTML during concurrent calls.
-let pluginListRenderQueue = Promise.resolve()
-function renderPluginList (plugins) {
-  const render = pluginListRenderQueue.then(async () => {
-    const { default: puppeteer } = await import("../../lib/puppeteer/puppeteer.js")
-    const templateDir = join("temp", "plugins-update")
-    const templateHash = createHash("sha256").update(pluginListTemplate).digest("hex").slice(0, 16)
-    const tplFile = join(templateDir, `catalog-${templateHash}.html`)
-    await fs.promises.mkdir(templateDir, { recursive: true })
-    await fs.promises.writeFile(tplFile, pluginListTemplate)
-
-    const pages = Math.ceil(plugins.length / pluginsPerPage)
-    const images = []
-    for (let offset = 0; offset < plugins.length; offset += pluginsPerPage) {
-      const page = images.length + 1
-      const rows = plugins.slice(offset, offset + pluginsPerPage).map((item, index) => ({
-        number: offset + index + 1,
-        name: String(item.pluginname || item.pathname || "未命名插件"),
-        author: String(item.author || "未知"),
-        description: String(item.describe || "暂无简介"),
-        url: String(item.url || "未知"),
-        pathname: String(item.pathname || "")
-      }))
-      const image = await puppeteer.screenshot("plugins-update-catalog", {
-        tplFile, saveId: "catalog", imgType: "png", page, pages, total: plugins.length, rows
-      })
-      if (!image) throw new Error(`第 ${page} 页渲染失败`)
-      images.push(image)
-    }
-    return images
-  })
-  pluginListRenderQueue = render.catch(() => {})
-  return render
-}
+const listSessions = new Map()
+const sessionLifetime = 30 * 60 * 1000
 export class example2 extends plugin {
   constructor () {
     super({
       name: "Plugin Manager",
       dsc: "Plugin Manager @HuTao",
       event: "message",
-      priority: -1,
+      priority: -Infinity,
       rule: [
         {
-          reg: "^#安装插件",
+          reg: "^#插件列表翻页\\s+[a-f0-9]{16}\\s+\\d+$",
+          fnc: "pluginListPage"
+        }, {
+          reg: "^#(安装插件|插件市场)$",
           fnc: "pluginList"
         }, {
-          reg: "^#安装(.*)$",
+          reg: "^#安装(?:插件)?\\s*(.+)$",
           fnc: "installPlugin"
         }, {
           reg: "^#代理安装插件(.*)$",
@@ -151,27 +73,8 @@ export class example2 extends plugin {
       await e.reply("未搜索到插件！")
       return true
     }
-    let msgList = []
-    msgList.push({
-      user_id: Bot.uin,
-      message: `搜索到${pluginList.length}个插件`,
-      nickname: Bot.nickname
-    })
-    for (let item of pluginList) {
-      let msgList_ =
-`插件名称:${item.pluginname}
-作者:${item.author}
-简介:${item.describe}
-插件链接:${item.url}
-安装指令:#安装${item.pathname}`
-      msgList.push({
-        user_id: Bot.uin,
-        message: msgList_,
-        nickname: Bot.nickname
-      })
-    }
-    if (e.isGroup) e.reply(await e.group.makeForwardMsg(msgList))
-    else e.reply(await e.friend.makeForwardMsg(msgList))
+    await this.sendPluginListAsImages(e, pluginList, "安装", `搜索到 ${pluginList.length} 个插件`)
+    return true
   }
 
   async installedPlugins (e) {
@@ -195,26 +98,7 @@ export class example2 extends plugin {
     for (let litem of local_plugins_list) {
       local_plugins_list_msg.push(await lplm(cloud_plugins_list, litem))
     }
-    let msgList = []
-    for (let item of local_plugins_list_msg) {
-      let msgList_ =
-`插件名称:${item.pluginname}
-作者:${item.author}
-简介:${item.describe}
-插件链接:${item.url}
-卸载指令:#卸载插件${item.pathname}`
-      msgList.push({
-        user_id: Bot.uin,
-        message: msgList_
-      })
-    }
-    let msg
-    try {
-      msg = await e.group.makeForwardMsg(msgList)
-    } catch {
-      msg = await e.friend.makeForwardMsg(msgList)
-    }
-    await e.reply(msg)
+    await this.sendPluginListAsImages(e, local_plugins_list_msg, "卸载", `已安装插件（${local_plugins_list_msg.length} 个）`)
     return true
   }
 
@@ -245,8 +129,9 @@ export class example2 extends plugin {
 
   async installPlugin (e) {
     if (!e.isMaster) return false
-    let commsg = e.msg.match(/^#安装(.*)$/)
-    let plugin_name = commsg[1]
+    let commsg = e.msg.match(/^#安装(?:插件)?\s*(.+)$/)
+    if (!commsg) return false
+    let plugin_name = commsg[1].trim()
     if (fs.existsSync(`./plugins/${plugin_name}`)) {
       await e.reply(`[${plugin_name}]该插件已经安装了`)
       return true
@@ -259,8 +144,8 @@ export class example2 extends plugin {
       }
     }
     if (plugin_onoff.length == 0) {
-      await e.reply(`[${plugin_name}]插件不存在！`)
-      return true
+      // 本清单未收录的名称或仓库地址继续交给系统安装器。
+      return false
     }
     await e.reply(`[${plugin_onoff[0].pluginname}]已搜索到插件，正在安装中……`)
     let com
@@ -276,8 +161,10 @@ export class example2 extends plugin {
     if (com_result.error) {
       await e.reply(`[${plugin_onoff[0].pluginname}]安装依赖时出现错误！`)
       console.log(com_result)
+      return true
     }
-    await e.reply(`[${plugin_onoff[0].pluginname}]插件安装成功！重启后生效`)
+    await this.sendInstallComplete(e, plugin_onoff[0])
+    return true
   }
 
   async proxyInstallPlugin (e) {
@@ -313,54 +200,229 @@ export class example2 extends plugin {
     if (com_result.error) {
       await e.reply(`[${plugin_onoff[0].pluginname}]安装依赖时出现错误！\n${com_result.stdout}`)
       console.log(com_result)
+      return true
     }
-    await e.reply(`[${plugin_onoff[0].pluginname}]插件安装成功！重启后生效`)
+    await this.sendInstallComplete(e, plugin_onoff[0])
+    return true
+  }
+
+  async sendInstallComplete (e, item) {
+    const text = `[${item.pluginname}]插件安装成功！重启后生效`
+    if (!this.isQQBot(e)) {
+      await e.reply([text, { type: "button", data: [[
+        { text: "重启", input: "#重启", send: true }
+      ]] }])
+      return
+    }
+    const bot = e.bot || Bot[e.self_id]
+    const id = randomBytes(16).toString("hex")
+    try {
+      bot.callback[id] = {
+        id: e.message_id, user_id: e.user_id, group_id: e.group_id,
+        message: "#重启", message_id: []
+      }
+      const timer = setTimeout(() => delete bot.callback[id], 5 * 60 * 1000)
+      timer.unref?.()
+      await e.reply({ type: "raw", data: [
+        { type: "markdown", content: text },
+        { type: "button", buttons: [{
+          id,
+          render_data: { label: "重启", visited_label: "重启", style: 1 },
+          action: { type: 1, permission: { type: 2 } }
+        }] }
+      ] })
+    } catch (error) {
+      if (bot.callback) delete bot.callback[id]
+      logger.error("安装完成重启按钮发送失败:", error)
+      await e.reply(`${text}\n发送 #重启 即可生效。`)
+    }
   }
 
   async pluginList (e) {
     if (!e.isMaster) return false
-    let images
-    try {
-      const plugins = await this.getplugins()
-      if (!Array.isArray(plugins)) throw new Error("插件目录格式无效")
-      images = plugins.length ? await renderPluginList(plugins) : []
-    } catch (err) {
-      console.error("[插件安装器] 生成插件列表失败", err)
-      await e.reply("插件列表生成失败，请稍后重试。")
-      return true
-    }
-    if (images.length === 0) {
-      await e.reply("插件列表为空。")
-      return true
-    }
-    if (images.length === 1) {
-      await e.reply(images[0])
-      return true
-    }
-
-    // Group and private images must be packaged by their own contact.
-    const contact = e.isGroup ? e.group : e.friend
-    if (typeof contact?.makeForwardMsg !== "function") {
-      await e.reply("当前 QQ 适配器不支持合并转发插件列表。")
-      return true
-    }
-    let forward
-    try {
-      const user_id = e.self_id ?? e.bot?.uin
-      const nickname = e.bot?.nickname || "插件安装器"
-      forward = await contact.makeForwardMsg(images.map(image => ({
-        user_id,
-        nickname,
-        message: [image]
-      })))
-      if (!forward) throw new Error("合并转发消息为空")
-    } catch (err) {
-      console.error("[插件安装器] 创建列表合并转发失败", err)
-      await e.reply("插件列表合并转发失败，请稍后重试。")
-      return true
-    }
-    await e.reply(forward)
+    let plugins_list = await this.getplugins()
+    await this.sendPluginListAsImages(e, plugins_list, "安装", `插件列表（${plugins_list.length} 个）`)
     return true
+  }
+
+  async sendPluginListAsImages (e, plugins, action, title) {
+    if (!plugins.length) {
+      await e.reply("暂无插件。")
+      return
+    }
+    if (this.isQQBot(e)) {
+      await this.startMarkdownList(e, plugins, action, title)
+      return
+    }
+    try {
+      const messages = []
+      const pageSize = 20
+      for (let i = 0; i < plugins.length; i += pageSize) {
+        const page = plugins.slice(i, i + pageSize)
+        const image = await this.renderPluginPage(page, title, i / pageSize + 1, Math.ceil(plugins.length / pageSize), action)
+        messages.push({
+          user_id: e.self_id || Bot.uin,
+          nickname: Bot.nickname,
+          message: [segment.image(image)]
+        })
+      }
+
+      const forward = e.isGroup
+        ? await e.group.makeForwardMsg(messages)
+        : await e.friend.makeForwardMsg(messages)
+      await e.reply(forward)
+    } catch (error) {
+      logger.error("插件列表图片渲染或合并转发失败:", error)
+      await e.reply("插件列表图片生成失败，请检查 Puppeteer 配置或日志。")
+    }
+  }
+
+  isQQBot (e) {
+    const bot = e.bot || Bot[e.self_id]
+    return [bot?.adapter?.id, bot?.adapter?.name, e.adapter?.id, e.adapter?.name]
+      .some(name => typeof name === "string" && /^qqbot$/i.test(name))
+  }
+
+  listSessionOwner (e) {
+    return JSON.stringify([String(e.self_id), e.isGroup ? "group" : "private",
+      String(e.isGroup ? e.group_id : e.user_id), String(e.user_id)])
+  }
+
+  async startMarkdownList (e, plugins, action, title) {
+    for (const [key, session] of listSessions) {
+      if (session.expires <= Date.now()) listSessions.delete(key)
+    }
+    while (listSessions.size >= 100) listSessions.delete(listSessions.keys().next().value)
+    const token = randomBytes(8).toString("hex")
+    const pages = []
+    for (let i = 0; i < plugins.length; i += 20) {
+      pages.push(plugins.slice(i, i + 20).map(item => ({ ...item })))
+    }
+    listSessions.set(token, { owner: this.listSessionOwner(e), pages, title, action,
+      expires: Date.now() + sessionLifetime })
+    await this.sendMarkdownListPage(e, token, 1)
+  }
+
+  async pluginListPage (e) {
+    if (!e.isMaster || !this.isQQBot(e)) return false
+    const match = e.msg.match(/^#插件列表翻页\s+([a-f0-9]{16})\s+(\d+)$/)
+    if (!match) return false
+    await this.sendMarkdownListPage(e, match[1], Number(match[2]))
+    return true
+  }
+
+  async sendMarkdownListPage (e, token, requestedPage) {
+    const session = listSessions.get(token)
+    if (!session || session.expires <= Date.now()) {
+      listSessions.delete(token)
+      await e.reply("列表已过期，请重新发送列表或搜索指令。")
+      return
+    }
+    if (session.owner !== this.listSessionOwner(e)) {
+      await e.reply("请在原会话中使用自己的列表按钮，或重新查询。")
+      return
+    }
+    const total = session.pages.length
+    const current = Math.max(1, Math.min(total, Number.isSafeInteger(requestedPage) ? requestedPage : 1))
+    const buttons = []
+    const addButton = (text, number) => buttons.push({ text, number })
+    if (current > 1) {
+      addButton("首页", 1)
+      addButton("上一页", current - 1)
+    }
+    if (current < total) {
+      addButton("下一页", current + 1)
+      addButton("末页", total)
+    }
+    const bot = e.bot || Bot[e.self_id]
+    const adapter = bot.adapter
+    const callbackIds = []
+    try {
+      if (typeof adapter.makeMarkdownImage !== "function" || !bot.callback) {
+        throw new Error("当前 QQBot 适配器不支持图片 Markdown 或按钮回调")
+      }
+      const image = await this.renderPluginPage(session.pages[current - 1], session.title, current, total, session.action)
+      const markdownImage = await adapter.makeMarkdownImage(e, image, "插件列表")
+      // 注册适配器回调，按钮用 type:1，内部指令只交给事件处理器，不作为群消息发出。
+      const nativeButtons = buttons.map(button => {
+        const id = randomBytes(16).toString("hex")
+        callbackIds.push(id)
+        bot.callback[id] = {
+          id: e.message_id,
+          user_id: e.user_id,
+          group_id: e.group_id,
+          message: `#插件列表翻页 ${token} ${button.number}`,
+          message_id: []
+        }
+        const timer = setTimeout(() => delete bot.callback[id], Math.max(1, session.expires - Date.now()))
+        timer.unref?.()
+        return {
+          id,
+          render_data: { label: button.text, visited_label: button.text, style: 1 },
+          action: { type: 1, permission: { type: 2 } }
+        }
+      })
+      const inputButton = (label, command) => ({
+        id: randomBytes(16).toString("hex"),
+        render_data: { label, visited_label: label, style: 1 },
+        action: { type: 2, permission: { type: 2 }, data: command, enter: false }
+      })
+      const operationButtons = [inputButton("安装", "#安装插件")]
+      if (session.action === "卸载") operationButtons.push(inputButton("卸载", "#删除插件"))
+      await e.reply({ type: "raw", data: [
+        { type: "markdown", content: `${markdownImage.des}${markdownImage.url}` },
+        ...(nativeButtons.length ? [{ type: "button", buttons: nativeButtons }] : []),
+        { type: "button", buttons: operationButtons }
+      ] })
+    } catch (error) {
+      for (const id of callbackIds) delete bot.callback[id]
+      logger.error("QQBot 插件列表图片或回调按钮发送失败:", error)
+      await e.reply("图片列表发送失败，请检查渲染、图片上传和 QQBot 按钮回调日志。")
+    }
+  }
+
+  async renderPluginPage (plugins, title, pageNumber, pageCount, action) {
+    const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+    })[char])
+    const cards = plugins.map((item, index) => `
+      <article class="card">
+        <div class="card-title"><span class="number">${(pageNumber - 1) * 20 + index + 1}</span>${escapeHtml(item.pluginname || item.pathname)}</div>
+        <div class="author">作者：${escapeHtml(item.author || "未知")}</div>
+        <div class="description">${escapeHtml(item.describe || "暂无简介")}</div>
+        <div class="url">${escapeHtml(item.url || "未知")}</div>
+        <div class="command">#${action === "安装" ? "安装" : "卸载插件"}${escapeHtml(item.pathname)}</div>
+      </article>
+    `).join("")
+    const html = `<!doctype html>
+      <html><head><meta charset="utf-8"><style>
+        *{box-sizing:border-box}body{margin:0;padding:28px;background:#eef1f6;color:#202735;font-family:"Microsoft YaHei",Arial,sans-serif;width:1200px}
+        header{display:flex;justify-content:space-between;align-items:end;margin:0 2px 18px}
+        h1{font-size:27px;margin:0;font-weight:700}header span{font-size:15px;color:#697386}
+        .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+        .card{height:154px;overflow:hidden;background:#fff;border:1px solid #e1e6ef;border-radius:12px;padding:12px 15px;box-shadow:0 2px 7px #2027350d}
+        .card-title{font-weight:700;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:5px}
+        .number{display:inline-flex;width:23px;height:23px;margin-right:7px;border-radius:7px;align-items:center;justify-content:center;background:#eaf1ff;color:#356bd8;font-size:12px;vertical-align:1px}
+        .author{font-size:12px;color:#697386;margin-bottom:5px}
+        .description{font-size:12px;line-height:1.45;height:35px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;color:#3e4654}
+        .url{font-size:10px;color:#8290a5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:5px}
+        .command{font-size:12px;font-weight:600;color:#2663d9;margin-top:5px}
+        .empty{grid-column:1/-1;text-align:center;padding:70px;color:#697386}
+      </style></head><body>
+        <header><h1>${escapeHtml(title)}</h1><span>第 ${pageNumber}/${pageCount} 页 · 每页最多 20 个</span></header>
+        <main class="grid">${cards || '<div class="empty">暂无插件</div>'}</main>
+      </body></html>`
+
+    const { default: puppeteer } = await import("puppeteer")
+    const browser = await puppeteer.launch({ headless: true, args: ["--disable-gpu", "--disable-setuid-sandbox", "--no-sandbox", "--no-zygote"] })
+    try {
+      const page = await browser.newPage()
+      await page.setViewport({ width: 1200, height: 800, deviceScaleFactor: 1.5 })
+      await page.setContent(html, { waitUntil: "load" })
+      return await page.screenshot({ type: "png", fullPage: true })
+    } finally {
+      await browser.close()
+    }
   }
 
   async execSyncc (cmd) {
