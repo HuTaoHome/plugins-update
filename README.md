@@ -21,4 +21,5 @@ curl -o "./plugins/example/update.js" "https://raw.gitcode.com/HuTao777/plugins-
 | `#安装插件目录名` / `#安装插件插件目录名` | 安装指定插件，例如 `#安装miao-plugin` 或 `#安装插件miao-plugin` |
 | `#代理安装插件插件目录名` | 通过代理安装，例如 `#代理安装插件miao-plugin` |
 | `#删除插件插件目录名` / `#卸载插件插件目录名` | 卸载指定插件，例如 `#删除插件miao-plugin` |
+| `#更新依赖 插件目录名` | 在云崽工作区按目录筛选插件并安装依赖，例如 `#更新依赖 miao-plugin` 等同于 `pnpm --filter="./plugins/miao-plugin" --fail-if-no-match install` |
 | `#重启` | 调用机器人系统重启，使安装的插件生效 |

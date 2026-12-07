@@ -30,6 +30,9 @@ export class example2 extends plugin {
           reg: "^#代理安装插件(.*)$",
           fnc: "proxyInstallPlugin"
         }, {
+          reg: "^#更新依赖(?:\\s+.*)?$",
+          fnc: "updatePluginDependencies"
+        }, {
           reg: "^#(删除|卸载)插件(.*)$",
           fnc: "uninstallPlugin"
         }, {
@@ -203,6 +206,39 @@ export class example2 extends plugin {
       return true
     }
     await this.sendInstallComplete(e, plugin_onoff[0])
+    return true
+  }
+
+  async updatePluginDependencies (e) {
+    if (!e.isMaster) return false
+    const name = e.msg.match(/^#更新依赖(?:\s+(.*))?$/)?.[1]?.trim()
+    if (!name) {
+      await e.reply("用法：#更新依赖 插件目录名，例如 #更新依赖 miao-plugin")
+      return true
+    }
+    if (!/^[\p{L}\p{N}_-][\p{L}\p{N}\p{M}._-]*$/u.test(name) || name.endsWith(".") ||
+      ["adapter", "genshin", "system", "example", "other"].includes(name.toLowerCase())) {
+      await e.reply("请填写第三方插件的目录名，不支持路径或系统组件。")
+      return true
+    }
+    const dir = "./plugins/" + name
+    try {
+      if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
+        !fs.lstatSync(dir + "/package.json", { throwIfNoEntry: false })?.isFile()) {
+        await e.reply("没有找到该插件的目录或 package.json，未执行依赖安装。")
+        return true
+      }
+      if (!fs.existsSync("./pnpm-workspace.yaml")) {
+        await e.reply("云崽根目录缺少 pnpm-workspace.yaml，未执行依赖安装。")
+        return true
+      }
+      const { error } = await this.execSyncc('pnpm --filter="' + dir + '" --fail-if-no-match install')
+      if (error) throw error
+      await e.reply("[" + name + "]依赖安装成功！")
+    } catch (error) {
+      console.error("[" + name + "]依赖安装失败：", error)
+      await e.reply("[" + name + "]依赖安装失败，请确认插件已加入 pnpm 工作区，并查看云崽日志。")
+    }
     return true
   }
 
